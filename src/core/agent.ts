@@ -10,6 +10,12 @@ const MAX_TURNS = 6; // 防止工具调用死循环
 
 export class Agent {
   private history: ChatMessage[] = [];
+  // 记录本轮对话已执行过的工具调用，避免小模型反复调用同一个工具卡死
+  private seenCalls = new Set<string>();
+
+  private callKey(call: ToolCall): string {
+    return `${call.function.name}:${call.function.arguments}`;
+  }
 
   constructor(private readonly plugins: PluginManager) {}
 
@@ -21,7 +27,9 @@ export class Agent {
         role: 'system',
         content:
           '你是一个严谨的中文研究助手。回答要基于事实、简洁明了。' +
-          '当需要实时信息或网页内容时，主动调用提供的工具，不要凭空编造。\n\n' +
+          '当需要实时信息或网页内容时，主动调用提供的工具，不要凭空编造。\n' +
+          '重要：同一个工具用相同的参数最多调用一次。如果搜索结果不能回答用户的问题，' +
+          '就直接根据已有结果如实回答（可以说明信息有限），不要重复调用工具。\n\n' +
           preset.systemPrompt,
       },
     ];
@@ -58,6 +66,7 @@ export class Agent {
   /** 处理一句话，返回最终答复 */
   async ask(input: string): Promise<string> {
     this.seed();
+    this.seenCalls.clear();
     this.history.push({ role: 'user', content: input });
 
     const schemas = this.plugins.activeSchemas();
@@ -67,12 +76,37 @@ export class Agent {
 
       // 模型想调用工具
       if (reply.tool_calls && reply.tool_calls.length) {
+        // 过滤掉已经用相同参数调用过的工具，防止死循环
+        const freshCalls = reply.tool_calls.filter((call) => {
+          const key = this.callKey(call);
+          if (this.seenCalls.has(key)) return false;
+          this.seenCalls.add(key);
+          return true;
+        });
+
         this.history.push({
           role: 'assistant',
           content: reply.content,
           tool_calls: reply.tool_calls,
         });
-        await this.runTools(reply.tool_calls);
+
+        if (freshCalls.length === 0) {
+          // 模型在原地打转：告诉它工具结果已经拿到了，逼它自己给出答案
+          console.log('  [agent] 检测到重复工具调用，要求模型基于已有结果作答。');
+          this.history.push({
+            role: 'user',
+            content:
+              '你已经用相同的参数调用过这个工具了，结果就在上面的对话里。' +
+              '现在请不要再调用任何工具，直接根据已有信息给出你的回答；' +
+              '如果信息不足，就如实说明。',
+          });
+          const forced = await chat(this.history, []); // 不给工具，强制回答
+          const answer = forced.content ?? '(模型没有返回内容)';
+          this.history.push({ role: 'assistant', content: answer });
+          return answer;
+        }
+
+        await this.runTools(freshCalls);
         continue; // 带着工具结果再问一次模型
       }
 
