@@ -132,12 +132,38 @@ const searchDuckDuckGo: SearchFn = async (query, count) => {
   return lines.length > 0 ? `[来源: DuckDuckGo]\n\n${lines.join('\n\n')}` : null;
 };
 
+/** 疑问词/语气词：这些词放进搜索框只会把 Bing 带偏 */
+const FILLER_WORDS = [
+  '有几个', '有多少个', '有多少', '是什么', '是什么样的', '有哪些', '哪些',
+  '怎么样', '怎么办', '为什么', '请问', '帮我查一下', '帮我查', '帮我搜索',
+  '帮我', '查一下', '搜索一下', '我想知道', '告诉我', '现在的', '目前的',
+  '最新的', '一下', '吗', '呢', '啊', '？', '?',
+];
+
+/**
+ * 把模型给的长问句整理成 Bing/Jina 友好的短关键词。
+ * 例："岭南师范学院计算机与智能教育学院有几个专任教师"
+ *   → "岭南师范学院 计算机与智能教育学院 专任教师"
+ */
+function normalizeQuery(raw: string): { q: string; changed: boolean } {
+  let q = raw.trim();
+  const before = q;
+  for (const word of FILLER_WORDS) q = q.split(word).join(' ');
+  q = q.replace(/[，,。！!、：:；;]/g, ' ').replace(/\s+/g, ' ').trim();
+
+  // 仍然是长串（无空格且 >14 字）时，在常见机构后缀后补空格，帮搜索引擎分词
+  if (!q.includes(' ') && q.length > 14) {
+    q = q.replace(/(学院|大学|学校|中学|小学|公司|集团|医院|政府|教育局|交通局)/g, '$1 ').trim();
+  }
+  return { q, changed: q !== before };
+}
+
 /** 依次尝试各后端，返回第一个成功的结果 */
 async function search(query: string, count: number): Promise<string> {
   const backends: { name: string; fn: SearchFn }[] = [
     ...(SERPER_KEY ? [{ name: 'Serper', fn: searchSerper }] : []),
+    { name: 'Jina', fn: searchJina },   // 语义搜索，对中文长尾词更友好，优先
     { name: 'Bing', fn: searchBing },
-    { name: 'Jina', fn: searchJina },
     { name: 'DuckDuckGo', fn: searchDuckDuckGo },
   ];
 
@@ -154,6 +180,29 @@ async function search(query: string, count: number): Promise<string> {
   throw new Error(`所有搜索后端均失败（${errors.join('; ')}）`);
 }
 
+/**
+ * 结果质量检查：Bing 对长词会返回"岭南百科"这种与查询无关的结果。
+ * 若结果里连查询中的关键词都没命中，就认为跑偏了。
+ */
+function looksOffTarget(query: string, result: string): boolean {
+  const tokens = query.split(/\s+/).filter((t) => t.length >= 2);
+  if (!tokens.length) return false;
+  const hits = tokens.filter((t) => result.includes(t)).length;
+  return hits === 0; // 一个关键词都没命中 → 跑偏
+}
+
+/** 把长查询拆成短词候选：原词优先，其次逐个词，最后取前两个词 */
+function queryCandidates(query: string): string[] {
+  const tokens = query.split(/\s+/).filter(Boolean);
+  const candidates = [query];
+  if (tokens.length > 1) {
+    for (const t of tokens) if (t.length >= 2 && !candidates.includes(t)) candidates.push(t);
+    const firstTwo = tokens.slice(0, 2).join(' ');
+    if (!candidates.includes(firstTwo)) candidates.push(firstTwo);
+  }
+  return candidates;
+}
+
 export const webSearchTool: Tool = {
   schema: {
     type: 'function',
@@ -161,7 +210,10 @@ export const webSearchTool: Tool = {
       name: 'web_search',
       description:
         '联网搜索网页。当用户询问实时信息、新闻、近期事件、你不确定的事实，' +
-        '或明确要求"搜索/查一下"时使用。返回标题、链接和摘要。',
+        '或明确要求"搜索/查一下"时使用。返回标题、链接和摘要。' +
+        '重要：query 必须是简短的关键词，不要传完整问句（搜索引擎对长问句会跑偏）。' +
+        '把问题里的核心名词挑出来，用空格隔开，例如问"岭南师范学院计算机学院有几个老师"，' +
+        '应传"岭南师范学院 计算机学院 师资"。',
       parameters: {
         type: 'object',
         properties: {
@@ -179,10 +231,24 @@ export const webSearchTool: Tool = {
     },
   },
   handler: async (args) => {
-    const query = String(args.query ?? '').trim();
-    if (!query) return '错误：query 不能为空';
+    const raw = String(args.query ?? '').trim();
+    if (!raw) return '错误：query 不能为空';
+    const { q } = normalizeQuery(raw);
+    const count = Number(args.count ?? 5);
+    // 依次尝试原词和拆短后的词，跳过"跑偏"的结果，直到找到相关的
+    for (const candidate of queryCandidates(q)) {
+      try {
+        const result = await search(candidate, count);
+        if (!looksOffTarget(candidate, result)) {
+          return candidate !== q ? `[原词无相关结果，改用: "${candidate}"]\n\n${result}` : result;
+        }
+      } catch {
+        // 这个候选词所有后端都失败，试下一个
+      }
+    }
+    // 所有候选都跑偏，返回最后一次的结果，至少证明确实联网了
     try {
-      return await search(query, Number(args.count ?? 5));
+      return await search(q, count);
     } catch (err) {
       return `搜索失败：${(err as Error).message}`;
     }
