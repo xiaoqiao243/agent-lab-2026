@@ -92,7 +92,7 @@ agent-lab/
 ## 五、API 说明
 
 - **模型**：硅基流动 `https://api.siliconflow.cn/v1/chat/completions`，默认模型
-  `Qwen/Qwen2.5-7B-Instruct`（永久免费且支持 Tool Calls）；OpenAI 兼容格式。
+  `deepseek-ai/DeepSeek-V4.1-Flash`（永久免费且支持 Tool Calls）；OpenAI 兼容格式。
 - **web_search**：多后端自动降级——① Serper（可选，配了 key 优先）
   ② Jina Search `GET https://s.jina.ai/?q=xxx`（免密钥，Markdown 输出）
   ③ DuckDuckGo `GET https://html.duckduckgo.com/html/?q=xxx`（免密钥）。

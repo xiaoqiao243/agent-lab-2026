@@ -6,11 +6,12 @@
 import type { ChatMessage, ToolCall } from '../types.js';
 
 const API_KEY = process.env.SILICONFLOW_API_KEY ?? '';
-const MODEL = process.env.MODEL ?? 'Qwen/Qwen2.5-7B-Instruct';
+const MODEL = process.env.MODEL ?? 'deepseek-ai/DeepSeek-V4.1-Flash';
 const BASE_URL = process.env.LLM_BASE_URL ?? 'https://api.siliconflow.cn/v1';
 
-const MAX_RETRIES = 3;      // 最多重试 3 次
-const RETRY_BASE_MS = 800;  // 退避基数：800ms → 1.6s → 3.2s
+const MAX_RETRIES = 3;       // 最多重试 3 次
+const RETRY_BASE_MS = 800;   // 退避基数：800ms → 1.6s → 3.2s
+const TIMEOUT_MS = 25000;    // 单次请求超时（正常 0.7~5s，超过 25s 基本是服务端卡住）
 
 interface ChatResponse {
   choices?: Array<{
@@ -23,11 +24,31 @@ interface ChatResponse {
   error?: { message?: string; code?: number };
 }
 
+type RequestError = Error & { status?: number; code?: number };
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** 判断错误是否值得重试：服务端错误(5xx)、限流(429)、网络抖动 */
-function isRetryable(status: number, code?: number): boolean {
-  return status >= 500 || status === 429 || code === 50507;
+/** 是否为「请求超时 / 连接中断」类错误 */
+function isTimeout(err: Error): boolean {
+  return (
+    err.name === 'TimeoutError' ||
+    err.name === 'AbortError' ||
+    /aborted|timeout|terminated|network/i.test(err.message)
+  );
+}
+
+/** 判断错误是否值得重试：服务端错误(5xx)、限流(429)、超时、已知故障码(50507) */
+function isRetryable(err: RequestError): boolean {
+  const status = err.status ?? 0;
+  return status >= 500 || status === 429 || err.code === 50507 || isTimeout(err);
+}
+
+/** 把底层英文报错转成对使用者友好的描述 */
+function friendlyError(err: RequestError): string {
+  if (isTimeout(err)) {
+    return '模型服务响应超时（硅基流动偶发卡顿）。已自动重试仍失败，请稍后再试或换个问题。';
+  }
+  return `SiliconFlow 返回 ${err.status ?? '?'}${err.code ? `/${err.code}` : ''}: ${err.message}`;
 }
 
 async function requestOnce(
@@ -40,7 +61,7 @@ async function requestOnce(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(60000),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
 
   const data = (await resp.json()) as ChatResponse;
@@ -58,7 +79,7 @@ async function requestOnce(
 
 /**
  * 发起一次对话。tools 为空时就是普通聊天；传 tools 时模型可自主决定是否调用工具。
- * 遇到 500 / 429 / 50507 会自动指数退避重试，避免服务端偶发抖动导致整个对话失败。
+ * 遇到 500 / 429 / 50507 / 请求超时 会自动指数退避重试，避免服务端偶发抖动导致整个对话失败。
  */
 export async function chat(
   messages: ChatMessage[],
@@ -76,21 +97,19 @@ export async function chat(
     body.tool_choice = 'auto';
   }
 
-  let lastError: Error = new Error('未知错误');
+  let lastError: RequestError = new Error('未知错误');
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     try {
       return await requestOnce(body);
     } catch (err) {
-      lastError = err as Error;
-      const status = (err as { status?: number }).status ?? 0;
-      const code = (err as { code?: number }).code;
-      const retryable = isRetryable(status, code);
-      if (!retryable || attempt === MAX_RETRIES) break;
+      lastError = err as RequestError;
+      if (!isRetryable(lastError) || attempt === MAX_RETRIES) break;
 
       const wait = RETRY_BASE_MS * 2 ** attempt;
-      console.log(`  [llm] 服务端错误(${status}/${code ?? '-'})，${wait}ms 后重试 ${attempt + 1}/${MAX_RETRIES}...`);
+      const reason = isTimeout(lastError) ? '请求超时' : `服务端错误(${lastError.status}/${lastError.code ?? '-'})`;
+      console.log(`  [llm] ${reason}，${wait}ms 后重试 ${attempt + 1}/${MAX_RETRIES}...`);
       await sleep(wait);
     }
   }
-  throw lastError;
+  throw new Error(friendlyError(lastError));
 }

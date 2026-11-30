@@ -6,16 +6,14 @@ import type { ChatMessage, ToolCall } from '../types.js';
 import { chat } from '../llm/siliconflow.js';
 import type { PluginManager } from './plugin-manager.js';
 
-const MAX_TURNS = 6; // 防止工具调用死循环
+const MAX_TURNS = 5;        // 防止工具调用死循环
+const MAX_CALLS_PER_TOOL = 2; // 同一个工具最多调用 2 次（按名字算，不看参数）
 
 export class Agent {
   private history: ChatMessage[] = [];
-  // 记录本轮对话已执行过的工具调用，避免小模型反复调用同一个工具卡死
-  private seenCalls = new Set<string>();
-
-  private callKey(call: ToolCall): string {
-    return `${call.function.name}:${call.function.arguments}`;
-  }
+  // 按工具名统计调用次数：小模型爱在几个工具间来回跳、且每次参数都略有不同，
+  // 用「名字+参数」当 key 拦不住，所以这里按工具名计数更稳。
+  private callCounts = new Map<string, number>();
 
   constructor(private readonly plugins: PluginManager) {}
 
@@ -66,7 +64,7 @@ export class Agent {
   /** 处理一句话，返回最终答复 */
   async ask(input: string): Promise<string> {
     this.seed();
-    this.seenCalls.clear();
+    this.callCounts.clear();
     this.history.push({ role: 'user', content: input });
 
     const schemas = this.plugins.activeSchemas();
@@ -76,11 +74,12 @@ export class Agent {
 
       // 模型想调用工具
       if (reply.tool_calls && reply.tool_calls.length) {
-        // 过滤掉已经用相同参数调用过的工具，防止死循环
+        // 过滤掉调用次数已超限的工具，防止在多个工具间来回跳导致死循环
         const freshCalls = reply.tool_calls.filter((call) => {
-          const key = this.callKey(call);
-          if (this.seenCalls.has(key)) return false;
-          this.seenCalls.add(key);
+          const name = call.function.name;
+          const used = this.callCounts.get(name) ?? 0;
+          if (used >= MAX_CALLS_PER_TOOL) return false;
+          this.callCounts.set(name, used + 1);
           return true;
         });
 
