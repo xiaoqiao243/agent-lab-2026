@@ -14,7 +14,7 @@ import type { Tool } from '../types.js';
 
 const SERPER_KEY = process.env.SERPER_API_KEY ?? '';
 const JINA_KEY = process.env.JINA_API_KEY ?? '';
-const MAX_CONTENT = 8000;
+const MAX_CONTENT = 4000; // 控制塞进模型的长度：太大容易触发服务端 50507
 
 type SearchFn = (query: string, count: number) => Promise<string | null>;
 
