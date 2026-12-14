@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Harness Bench Linux/macOS 可执行包装
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec node "$DIR/dsh.cjs" "$@"
