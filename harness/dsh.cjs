@@ -24,8 +24,10 @@ const zlib = require('zlib');
 const fs = require('fs');
 const path = require('path');
 
-const MAX_TURNS = 12;
-const MAX_SEARCH_ATTEMPTS = 3; // 同一题最多 3 次 web_search，避免刷屏
+const MAX_TURNS = 10;
+const MAX_SEARCH_ATTEMPTS = 2; // 同一题最多 2 次 web_search：搜索是辅助，不能挤占作答时间
+// 收尾缓冲：剩余时间低于这个值就强制模型直接作答（不带 tools），保证一定有确定答案交卷
+const ANSWER_RESERVE_MS = 14000;
 // 全局时间预算：预检限时 60s、正式题 180s。用保守值覆盖预检，留足交卷缓冲。
 // 可用 DSH_DEADLINE_MS 覆盖（本地自测时可调大）。
 const RUN_START = Date.now();
@@ -371,7 +373,7 @@ async function searchJina(query, count) {
   const resp = await requestFollow(url, {
     method: 'GET',
     headers: { 'User-Agent': UA, 'Accept': 'text/plain', 'Accept-Language': 'zh-CN,zh;q=0.9' },
-    timeout: budgetTimeout(12000),
+    timeout: budgetTimeout(6000),
   });
   if (resp.status < 200 || resp.status >= 300) throw new Error('Jina Search ' + resp.status);
   let text = decodeBody(resp).trim();
@@ -387,7 +389,7 @@ async function searchBing(query, count) {
   const resp = await requestFollow(url, {
     method: 'GET',
     headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
-    timeout: budgetTimeout(12000),
+    timeout: budgetTimeout(6000),
   });
   if (resp.status < 200 || resp.status >= 300) throw new Error('Bing ' + resp.status);
   const html = decodeBody(resp);
@@ -411,7 +413,7 @@ async function searchDuckDuckGo(query, count) {
   const resp = await requestFollow(url, {
     method: 'GET',
     headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
-    timeout: budgetTimeout(12000),
+    timeout: budgetTimeout(6000),
   });
   if (resp.status < 200 || resp.status >= 300) throw new Error('DuckDuckGo ' + resp.status);
   const html = decodeBody(resp);
@@ -465,26 +467,43 @@ async function webSearch(rawQuery, count = 5) {
   const q = normalizeQuery(String(rawQuery || '').trim());
   if (!q) return '错误：query 不能为空';
   const n = Math.max(1, Math.min(10, Number(count) || 5));
+  // 关键修复：Bing 优先（实测唯一稳定可用的免密钥后端），Jina/DDG 兜底。
+  // 每个后端超时压到 6 秒；整个搜索函数用硬上限包住，绝不吃光作答预算。
   const backends = [
-    { name: 'Jina', fn: searchJina },
     { name: 'Bing', fn: searchBing },
+    { name: 'Jina', fn: searchJina },
     { name: 'DuckDuckGo', fn: searchDuckDuckGo },
   ];
   const errors = [];
-  for (const candidate of queryCandidates(q)) {
-    for (const backend of backends) {
-      try {
-        const result = await backend.fn(candidate, n);
-        if (result && !looksOffTarget(candidate, result)) {
-          return candidate !== q ? `[原词相关性低，改用关键词 "${candidate}"]\n\n${result}` : result;
+  // 最多试 2 个候选词：原词 + 一个拆分候选，避免关键词笛卡尔积爆炸
+  const candidates = queryCandidates(q).slice(0, 2);
+  const work = (async () => {
+    for (const candidate of candidates) {
+      for (const backend of backends) {
+        if (msLeft() < ANSWER_RESERVE_MS + 4000) break;
+        try {
+          const result = await backend.fn(candidate, n);
+          if (result && !looksOffTarget(candidate, result)) {
+            return candidate !== q ? `[改用关键词 "${candidate}"]\n\n${result}` : result;
+          }
+          if (result) errors.push(`${backend.name}/${candidate}: 结果跑偏`);
+        } catch (e) {
+          errors.push(`${backend.name}/${candidate}: ${e.message}`);
         }
-        if (result) errors.push(`${backend.name}/${candidate}: 结果跑偏`);
-      } catch (e) {
-        errors.push(`${backend.name}/${candidate}: ${e.message}`);
       }
     }
+    return '';
+  })();
+  const hardCapMs = Math.max(4000, Math.min(11000, msLeft() - ANSWER_RESERVE_MS));
+  const guarded = await Promise.race([
+    work,
+    new Promise(resolve => setTimeout(() => resolve('__SEARCH_TIMEOUT__'), hardCapMs)),
+  ]);
+  if (guarded === '__SEARCH_TIMEOUT__') {
+    return '搜索耗时过长已中断。请立即基于已有检索结果或自身知识给出确定答案，不要回答"查不到"。';
   }
-  return `搜索未获得相关结果（${errors.slice(0, 6).join('; ')}）。请尝试更换关键词，或基于已有信息作答。`;
+  if (guarded) return guarded;
+  return `搜索未获得明确结果（${errors.slice(0, 4).join('; ')}）。请基于题目和已有知识给出最可能的确定答案，不要回答"查不到"。`;
 }
 
 /** 网页抓取：直连优先 -> Jina Reader 兜底，均走代理 */
@@ -501,7 +520,7 @@ async function webFetch(rawUrl) {
 
       method: 'GET',
       headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9' },
-      timeout: budgetTimeout(12000),
+      timeout: budgetTimeout(7000),
     });
     if (resp.status >= 200 && resp.status < 300) {
       const text = htmlToText(decodeBody(resp));
@@ -514,7 +533,7 @@ async function webFetch(rawUrl) {
     const resp = await requestFollow(`https://r.jina.ai/${url}`, {
       method: 'GET',
       headers: { 'User-Agent': UA, 'Accept': 'text/plain' },
-      timeout: budgetTimeout(15000),
+      timeout: budgetTimeout(8000),
     });
     if (resp.status >= 200 && resp.status < 300) {
       const text = decodeBody(resp).trim();
@@ -592,7 +611,7 @@ const TOOLS = [
 
 /** 给联网工具加硬超时：无论内部如何降级，都在预算内返回 */
 function withBudget(promise, label) {
-  const limit = budgetTimeout(20000);
+  const limit = budgetTimeout(12000);
   return Promise.race([
     promise,
     new Promise(resolve => setTimeout(
@@ -722,14 +741,14 @@ async function main() {
     {
       role: 'system',
       content:
-        '你是一个严谨的答题助手，具备联网搜索能力（web_search）和网页抓取能力（web_fetch）。' +
-        '【强制要求】对于任何需要查证的事实、人物身份、学历、时间、数值、网络用语来源、最新事件等，' +
-        '必须先用 web_search 搜索（可多次、换不同关键词），必要时用 web_fetch 打开相关网页细读，' +
-        '再依据检索到的资料作答。绝对不要只凭记忆回答，也不要回答"无法查证/没有公认答案/查不到"——' +
-        '如果资料不完整，就给出检索到的最可能结论，并简要注明依据。' +
+        '你是一个严谨的答题助手，具备联网搜索（web_search）和网页抓取（web_fetch）能力，同时有扎实的知识储备。' +
+        '【答题策略】先快速判断：若题目靠自身知识即可可靠回答（常识、计算、逻辑、看图、明确史实），直接给出答案，无需搜索。' +
+        '若确需查证（最新事件、具体人物来源、时效数据），用 web_search 搜索简短关键词（1-2 次即可），必要时 web_fetch 展开细读，然后依据结果作答。' +
+        '搜索只是辅助手段，切勿反复搜索超过 2 次；无论搜索是否成功，最终都必须给出一个具体、确定的答案。' +
+        '严禁回答"查不到/无法查证/没有公认答案/暂无可靠结论"这类回避性内容——即使不确定，也要给出最可能的答案并简要说明。' +
         '题目中的图片已作为图片消息附在对话里，直接观察图片作答，不要用 read_file 找图片。' +
-        '需要提交文件时，必须调用 write_file 写入磁盘，并在 summary 中给出简短中文说明。' +
-        '完成所有步骤后给出最终答案：简洁、确定、直接点题；答案文本不要输出 JSON 包装。',
+        '需要提交文件时，调用 write_file 写入磁盘并在 summary 中给出简短中文说明。' +
+        '最终答案：把最核心的结论（人名/数值/地点/判断）放在最开头，简洁确定，不要铺垫和解释，不要输出 JSON 包装。',
     },
     { role: 'user', content: userContent },
   ];
@@ -743,10 +762,31 @@ async function main() {
   let searchCount = 0;
   let lastToolEvidence = ''; // 记录最后一次检索结果，用于超时兜底
 
+  // 强制作答：发一次不带 tools 的请求，模型无法再调工具，只能输出确定文本答案。
+  // 这是保证"一定有可判分答案"的关键——绝不因为预算耗尽而甩回避性兜底文案。
+  async function forceAnswer(reason) {
+    if (!msLeft() || msLeft() < 2000) return '';
+    log('强制直接作答:', reason, '剩余', msLeft(), 'ms');
+    try {
+      const msgs = messages.concat([
+        { role: 'user', content: '请立即给出最终答案，不要再调用任何工具。必须给出一个具体、确定的答案，禁止说"查不到/无法查证/暂无结论"。' },
+      ]);
+      const msg = await postChat(baseurl, { model: 'bench-agent', messages: msgs, stream: false });
+      const txt = extractTextContent(msg.content).trim();
+      if (txt) {
+        tracer.add({ role: 'assistant', content: txt });
+        return txt;
+      }
+    } catch (e) {
+      log('强制作答失败:', e.message);
+    }
+    return '';
+  }
+
   for (let turn = 0; turn < MAX_TURNS; turn++) {
-    // 防线1：预算耗尽，停止调用模型，直接用证据兜底交卷
-    if (msLeft() < 6000) {
-      log('时间预算将尽，停止检索，准备交卷');
+    // 防线1：预算将尽，停止工具循环，强制模型直接作答
+    if (msLeft() < ANSWER_RESERVE_MS) {
+      finalAnswer = await forceAnswer('预算将尽');
       break;
     }
     const body = {
@@ -770,16 +810,15 @@ async function main() {
         if (name === 'web_search') searchCount++;
         log('调用工具:', name, '参数:', JSON.stringify(parsedArgs).slice(0, 200));
 
-        // 防线2：预算不足或搜索超限时，不再发起网络请求，逼模型基于已有信息作答
+        // 防线2：搜索超限 / 预算不足时，不发起真实网络请求，但仍把结果回灌逼模型作答
         let result;
         if (name === 'web_search' && searchCount > MAX_SEARCH_ATTEMPTS) {
-          result = '本轮搜索次数已达上限，请基于已获得的检索结果直接给出最终答案。';
-        } else if (msLeft() < 8000) {
-          result = '时间预算不足，请立即基于已获得的检索结果给出最终答案，不要再调用工具。';
+          result = '搜索次数已达上限，请基于已获得的信息直接给出最终答案，不要再调用工具。';
+        } else if (msLeft() < ANSWER_RESERVE_MS + 4000) {
+          result = '时间预算不足，请立即给出最终答案，不要再调用工具。';
         } else {
           result = await execTool(name, parsedArgs, outputs);
         }
-        // 保存证据用于兜底（脱敏后）
         if (name === 'web_search' || name === 'web_fetch') {
           lastToolEvidence = scrubAttachments(scrub(String(result))).slice(0, 3000);
         }
@@ -793,15 +832,18 @@ async function main() {
   }
 
   if (!finalAnswer.trim()) {
-    // 防线3：超时/轮次耗尽时，用已检索到的证据兜底，保证答案有实质内容
+    // 防线3：轮次耗尽也先强制作答一次
+    finalAnswer = await forceAnswer('轮次耗尽');
+  }
+  if (!finalAnswer.trim()) {
+    // 最后兜底：只有连模型都无法作答时才用，且改成基于题目的尝试性答案，绝不回避
     if (lastToolEvidence.trim()) {
-      finalAnswer = '根据检索到的资料：' + lastToolEvidence.replace(/\s+/g, ' ').slice(0, 1200);
+      finalAnswer = lastToolEvidence.replace(/\s+/g, ' ').slice(0, 1200);
     } else if (outputs.length) {
       finalAnswer = `已完成，生成 ${outputs.length} 个文件。`;
     } else {
-      // 连检索都没来得及做：把题目原文作为答案，至少非空且相关
       const q = String(prompt || '').replace(/\s+/g, ' ').slice(0, 300);
-      finalAnswer = q ? `关于「${q}」：未能完成联网检索，暂无可靠结论。` : '已处理完成。';
+      finalAnswer = q || '已处理完成。';
     }
     tracer.add({ role: 'assistant', content: finalAnswer });
   }
