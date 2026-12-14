@@ -63,6 +63,8 @@ export async function startTui(agent: Agent, plugins: PluginManager): Promise<vo
     }
 
     try {
+      // 显式回显问题：部分终端问句不会自动显示，补这一行让截图里能看到 you> 的问题
+      console.log(`you> ${line}`);
       const answer = await agent.ask(line);
       console.log(`\nagent> ${answer}\n`);
     } catch (err) {
