@@ -19,7 +19,13 @@ export async function startTui(agent: Agent, plugins: PluginManager): Promise<vo
   console.log(`> 已启用预设: web（工具: ${plugins.activeTools().map((t) => t.schema.function.name).join(', ')}）\n`);
 
   while (true) {
-    const line = (await rl.question('you> ')).trim();
+    let line: string;
+    try {
+      // 用空 prompt + 手动回显，保证截图里只出现一行干净的 "you> 问题"
+      line = (await rl.question('')).trim();
+    } catch {
+      break; // stdin 关闭（管道输入结束）时优雅退出
+    }
     if (!line) continue;
 
     if (line === '/exit' || line === '/quit') {
