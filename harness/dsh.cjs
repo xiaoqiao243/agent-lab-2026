@@ -138,15 +138,31 @@ function parseRawResponse(raw) {
   return { status: m ? Number(m[1]) : 0, headers, bodyBuf, bodyText: bodyBuf.toString('utf8') };
 }
 
-/** 从原始 socket 收集响应 */
+/** 从原始 socket 收集响应：收到完整响应体就 resolve，不死等 keep-alive 的 end 事件 */
 function collect(stream, resolve, reject) {
   const chunks = [];
-  stream.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-  stream.on('error', reject);
-  stream.on('end', () => {
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
     try { resolve(parseRawResponse(Buffer.concat(chunks))); }
     catch (e) { reject(e); }
-  });
+  };
+  const maybeFinish = () => {
+    const buf = Buffer.concat(chunks);
+    const idx = buf.indexOf('\r\n\r\n');
+    if (idx < 0) return;
+    const head = buf.slice(0, idx).toString('latin1');
+    const body = buf.slice(idx + 4);
+    const cm = /content-length:\s*(\d+)/i.exec(head);
+    const chunked = /transfer-encoding:\s*chunked/i.test(head);
+    // 真实网站默认 keep-alive，不会主动关连接；必须按长度/分块结束标志提前收口
+    if (cm && body.length >= Number(cm[1])) return finish();
+    if (chunked && /(^|\r\n)0\r\n/i.test(body.toString('latin1'))) return finish();
+  };
+  stream.on('data', c => { chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)); maybeFinish(); });
+  stream.on('error', e => { if (!done) reject(e); });
+  stream.on('end', finish);
 }
 
 /**
@@ -175,6 +191,8 @@ function request(urlStr, opts = {}) {
     const h = Object.assign({}, headers);
     if (body && !h['Content-Length']) h['Content-Length'] = String(body.length);
     if (!h['Host']) h['Host'] = targetHost + (targetPort !== (isHttps ? 443 : 80) ? ':' + targetPort : '');
+    // 强制服务器响应后关闭连接，避免 keep-alive 导致 collect 卡在 end 事件上
+    h['Connection'] = 'close';
     let raw = `${method} ${reqPath} HTTP/1.1\r\n`;
     for (const k of Object.keys(h)) raw += `${k}: ${h[k]}\r\n`;
     transport.write(raw + '\r\n');
@@ -856,6 +874,9 @@ async function main() {
   };
   process.stdout.write('<hb_result>\n' + JSON.stringify(result, null, 2) + '\n</hb_result>\n');
   log('完成');
+  // stdout 已写完，主动退出：否则 keep-alive 的 socket 会把进程挂住直到超时，
+  // 造成每题耗时虚高、甚至被判执行超时。
+  process.exit(0);
 }
 
 main().catch(err => {
