@@ -7,11 +7,12 @@ import assert from 'node:assert/strict';
 import { PluginManager } from '../core/plugin-manager.js';
 import { webSearchTool } from '../tools/web-search.js';
 import { webFetchTool } from '../tools/web-fetch.js';
+import { weatherTool } from '../tools/weather.js';
 import { presets } from '../presets/index.js';
 
 function buildManager(): PluginManager {
   const pm = new PluginManager();
-  pm.registerTool(webSearchTool).registerTool(webFetchTool);
+  pm.registerTool(webSearchTool).registerTool(webFetchTool).registerTool(weatherTool);
   for (const p of presets) pm.registerPreset(p);
   return pm;
 }
@@ -22,7 +23,7 @@ test('preset 切换后工具集合正确变化', () => {
   pm.usePreset('web');
   assert.deepEqual(
     pm.activeTools().map((t) => t.schema.function.name),
-    ['web_search', 'web_fetch']
+    ['web_search', 'web_fetch', 'get_weather']
   );
 
   pm.usePreset('search-only');

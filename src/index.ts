@@ -6,6 +6,7 @@ import { PluginManager } from './core/plugin-manager.js';
 import { Agent } from './core/agent.js';
 import { webSearchTool } from './tools/web-search.js';
 import { webFetchTool } from './tools/web-fetch.js';
+import { weatherTool } from './tools/weather.js';
 import { presets } from './presets/index.js';
 import { startTui } from './tui/repl.js';
 
@@ -20,7 +21,7 @@ function main(): void {
   const plugins = new PluginManager();
 
   // 1) 注册所有工具插件
-  plugins.registerTool(webSearchTool).registerTool(webFetchTool);
+  plugins.registerTool(webSearchTool).registerTool(webFetchTool).registerTool(weatherTool);
 
   // 2) 注册所有 preset
   for (const preset of presets) plugins.registerPreset(preset);

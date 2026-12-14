@@ -40,6 +40,7 @@ export class Agent {
       const handler = this.plugins.getHandler(name);
       let result: string;
 
+      const started = Date.now();
       if (!handler) {
         result = `错误：工具 ${name} 在当前 preset 中不可用`;
       } else {
@@ -50,8 +51,12 @@ export class Agent {
           result = `工具执行异常：${(err as Error).message}`;
         }
       }
+      const elapsed = Date.now() - started;
 
-      console.log(`  [tool] ${name} -> ${result.slice(0, 160).replace(/\n/g, ' ')}...`);
+      console.log(
+        `  [tool] ${name}(${call.function.arguments}) -> ` +
+        `${result.slice(0, 160).replace(/\n/g, ' ')}...  ${elapsed} ms`
+      );
       this.history.push({
         role: 'tool',
         tool_call_id: call.id,
