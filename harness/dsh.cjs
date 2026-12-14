@@ -6,11 +6,12 @@
  *   dsh --baseurl <模型地址> --key <临时凭据> prompt "<完整提示词>"
  *
  * 设计要点：
- *  1. 不要求额外脚本路径 / 模型名 —— 直接 node dsh.cjs 即可运行。
- *  2. 请求必须走 HTTP_PROXY / HTTPS_PROXY（Node 原生 fetch 默认不走），
- *     这里手写 CONNECT 隧道 + TLS，并加载 Runner 注入的临时 CA。
- *  3. 凭据只放进 Authorization 头；日志、输出、轨迹中全部脱敏。
- *  4. 支持 write_file / read_file 工具，能产出文件并写 .jsonl 轨迹。
+ *  1. 直接 node dsh.cjs 即可运行，不需要额外脚本 / 模型名。
+ *  2. 所有出站 HTTP(S)（模型 + 搜索 + 抓取）都走 HTTP_PROXY / HTTPS_PROXY，
+ *     手写 CONNECT 隧道 + TLS，并加载 Runner 注入的临时 CA。
+ *  3. 凭据只放进模型请求的 Authorization 头；日志、输出、轨迹中全部脱敏。
+ *  4. 工具：write_file / read_file / web_search / web_fetch。
+ *     WebSearch Bench 的题目必须联网检索，模型不能只凭记忆作答。
  *  5. stdout 只输出一组 <hb_result> ... </hb_result>，内含一个 JSON 对象。
  *  6. 失败写 stderr 并以非零码退出。
  */
@@ -19,13 +20,15 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const zlib = require('zlib');
 const fs = require('fs');
 const path = require('path');
 
-const MAX_TURNS = 8;
+const MAX_TURNS = 12;
+const MAX_SEARCH_ATTEMPTS = 4; // 同一题最多 4 次 web_search，避免刷屏
 let KEY = '';
 
-/* ----------------------------- 工具函数 ----------------------------- */
+/* ----------------------------- 通用工具函数 ----------------------------- */
 
 function scrub(value) {
   if (!KEY) return value;
@@ -49,14 +52,13 @@ function parseArgs(argv) {
   const baseurl = argv[baseIdx + 1];
   const key = argv[keyIdx + 1];
   if (!baseurl || !key) throw new Error('--baseurl / --key 的值不能为空');
-  // prompt 后固定只接一个字符串；若被 shell 拆成多段则用空格拼回兜底
   let prompt = argv[promptIdx + 1];
   for (let i = promptIdx + 2; i < argv.length; i++) prompt += ' ' + argv[i];
   if (typeof prompt !== 'string' || prompt.length === 0) throw new Error('prompt 不能为空');
   return { baseurl, key, prompt };
 }
 
-/** 读取 Runner 注入的临时 CA（兼容多种常见环境变量名） */
+/** 读取 Runner 注入的临时 CA */
 function buildCaPem() {
   const names = ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE'];
   const pems = [];
@@ -66,7 +68,7 @@ function buildCaPem() {
       try { pems.push(fs.readFileSync(p, 'utf8')); } catch (_) { /* ignore */ }
     }
   }
-  if (!pems.length) return undefined; // 用 Node 默认根证书
+  if (!pems.length) return undefined;
   return [...tls.rootCertificates, ...pems].join('\n');
 }
 
@@ -82,10 +84,7 @@ function noProxyMatch(host) {
   });
 }
 
-/**
- * Chunked 解码必须在 Buffer 上按「字节」操作。
- * 之前用 JS 字符串按字节数切片，中文（UTF-8 多字节）会被切坏导致 JSON 截断。
- */
+/** chunked 解码：必须在 Buffer 上按字节操作，中文多字节不会被切坏 */
 function decodeChunked(buf) {
   const out = [];
   let pos = 0;
@@ -96,146 +95,421 @@ function decodeChunked(buf) {
     const size = parseInt(sizeLine, 16);
     if (Number.isNaN(size)) break;
     pos = nl + 2;
-    if (size === 0) break; // 最后一个 chunk（后面可能有 trailer）
-    out.push(buf.slice(pos, pos + size)); // 按字节精确切片
-    pos += size + 2; // 跳过该 chunk 后的 \r\n
+    if (size === 0) break;
+    out.push(buf.slice(pos, pos + size));
+    pos += size + 2;
   }
   return Buffer.concat(out);
 }
 
+/** 把一段原始 HTTP 响应拆成 {status, headers, bodyText, bodyBuf} */
+function parseRawResponse(raw) {
+  const idx = raw.indexOf('\r\n\r\n');
+  if (idx < 0) throw new Error('HTTP 响应格式异常: ' + raw.toString('utf8').slice(0, 160));
+  const head = raw.slice(0, idx).toString('latin1');
+  let bodyBuf = raw.slice(idx + 4);
+  const headers = {};
+  for (const line of head.split('\r\n').slice(1)) {
+    const ci = line.indexOf(':');
+    if (ci > 0) headers[line.slice(0, ci).trim().toLowerCase()] = line.slice(ci + 1).trim();
+  }
+  if (/chunked/i.test(headers['transfer-encoding'] || '')) bodyBuf = decodeChunked(bodyBuf);
+  if (/gzip/i.test(headers['content-encoding'] || '')) {
+    try { bodyBuf = zlib.gunzipSync(bodyBuf); } catch (_) { /* keep */ }
+  } else if (/deflate/i.test(headers['content-encoding'] || '')) {
+    try { bodyBuf = zlib.inflateSync(bodyBuf); } catch (_) { /* keep */ }
+  }
+  const m = head.match(/\s(\d{3})/);
+  return { status: m ? Number(m[1]) : 0, headers, bodyBuf, bodyText: bodyBuf.toString('utf8') };
+}
+
+/** 从原始 socket 收集响应 */
 function collect(stream, resolve, reject) {
   const chunks = [];
   stream.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
   stream.on('error', reject);
   stream.on('end', () => {
-    const raw = Buffer.concat(chunks);
-    const idx = raw.indexOf('\r\n\r\n');
-    if (idx < 0) return reject(new Error('HTTP 响应格式异常: ' + raw.toString('utf8').slice(0, 160)));
-    const head = raw.slice(0, idx).toString('latin1');
-    let bodyBuf = raw.slice(idx + 4);
-    if (/transfer-encoding:\s*chunked/i.test(head)) bodyBuf = decodeChunked(bodyBuf);
-    const m = head.match(/\s(\d{3})/);
-    resolve({ status: m ? Number(m[1]) : 0, body: bodyBuf.toString('utf8') });
+    try { resolve(parseRawResponse(Buffer.concat(chunks))); }
+    catch (e) { reject(e); }
   });
 }
 
-/** 经 HTTP(S) 代理：CONNECT 隧道 -> 可选 TLS -> 发送 POST */
-function viaProxy(proxyStr, targetHost, targetPort, isHttps, endpoint, payload, ca) {
+/**
+ * 通用出站请求：优先走代理（CONNECT 隧道 -> 可选 TLS -> 发请求），失败/NO_PROXY 时直连。
+ * @param {string} urlStr 完整 URL
+ * @param {object} opts {method, headers, body, timeout}
+ */
+function request(urlStr, opts = {}) {
+  const url = new URL(urlStr);
+  const isHttps = url.protocol === 'https:';
+  const targetHost = url.hostname;
+  const targetPort = Number(url.port) || (isHttps ? 443 : 80);
+  const method = opts.method || 'GET';
+  const headers = Object.assign({}, opts.headers || {});
+  const body = opts.body ? Buffer.from(opts.body) : null;
+  const timeout = opts.timeout || 30000;
+  const reqPath = url.pathname + url.search;
+  const ca = buildCaPem();
+
+  const proxyStr = isHttps
+    ? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy)
+    : (process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy);
+  const via = proxyStr && !noProxyMatch(targetHost);
+
+  function sendOn(transport, resolve, reject) {
+    const h = Object.assign({}, headers);
+    if (body && !h['Content-Length']) h['Content-Length'] = String(body.length);
+    if (!h['Host']) h['Host'] = targetHost + (targetPort !== (isHttps ? 443 : 80) ? ':' + targetPort : '');
+    let raw = `${method} ${reqPath} HTTP/1.1\r\n`;
+    for (const k of Object.keys(h)) raw += `${k}: ${h[k]}\r\n`;
+    transport.write(raw + '\r\n');
+    if (body) transport.write(body);
+    collect(transport, resolve, reject);
+  }
+
   return new Promise((resolve, reject) => {
-    let p;
-    try { p = new URL(proxyStr); } catch (e) { return reject(new Error('代理地址解析失败: ' + e.message)); }
-    const headers = {};
-    if (p.username || p.password) {
-      const cred = decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password);
-      headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(cred).toString('base64');
-    }
-    const req = http.request({
-      host: p.hostname,
-      port: Number(p.port) || 80,
-      method: 'CONNECT',
-      path: `${targetHost}:${targetPort}`,
-      headers,
-    });
-    const timer = setTimeout(() => req.destroy(new Error('代理连接超时')), 30000);
-    req.on('connect', (res, socket) => {
-      clearTimeout(timer);
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        return reject(new Error('代理 CONNECT 失败，状态 ' + res.statusCode));
+    if (via) {
+      let p;
+      try { p = new URL(proxyStr); }
+      catch (e) { return reject(new Error('代理地址解析失败: ' + e.message)); }
+      const proxyHeaders = {};
+      if (p.username || p.password) {
+        const cred = decodeURIComponent(p.username) + ':' + decodeURIComponent(p.password);
+        proxyHeaders['Proxy-Authorization'] = 'Basic ' + Buffer.from(cred).toString('base64');
       }
-      let transport = socket;
-      const send = () => {
-        const reqHeaders = {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + KEY,
-          'Content-Length': String(payload.length),
-          'Host': targetHost + (targetPort !== (isHttps ? 443 : 80) ? ':' + targetPort : ''),
-          'Connection': 'close',
-        };
-        let raw = `POST ${endpoint.pathname}${endpoint.search} HTTP/1.1\r\n`;
-        for (const k of Object.keys(reqHeaders)) raw += `${k}: ${reqHeaders[k]}\r\n`;
-        transport.write(raw + '\r\n');
-        transport.write(payload);
-        collect(transport, resolve, reject);
+      const preq = http.request({
+        host: p.hostname,
+        port: Number(p.port) || 80,
+        method: 'CONNECT',
+        path: `${targetHost}:${targetPort}`,
+        headers: proxyHeaders,
+      });
+      const timer = setTimeout(() => preq.destroy(new Error('代理连接超时')), timeout);
+      preq.on('connect', (res, socket) => {
+        clearTimeout(timer);
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          return reject(new Error('代理 CONNECT 失败，状态 ' + res.statusCode));
+        }
+        if (isHttps) {
+          const tlsSock = tls.connect({ socket, servername: targetHost, ca }, () => sendOn(tlsSock, resolve, reject));
+          tlsSock.on('error', reject);
+          tlsSock.setTimeout(timeout, () => tlsSock.destroy(new Error('TLS 请求超时')));
+        } else {
+          sendOn(socket, resolve, reject);
+        }
+      });
+      preq.on('error', reject);
+      preq.on('timeout', () => preq.destroy(new Error('代理连接超时')));
+      preq.end();
+    } else {
+      const mod = isHttps ? https : http;
+      const reqOpts = {
+        host: targetHost,
+        port: targetPort,
+        method,
+        path: reqPath,
+        headers,
+        ...(isHttps ? { ca } : {}),
       };
-      if (isHttps) {
-        transport = tls.connect({ socket, servername: targetHost, ca }, () => send());
-        transport.on('error', reject);
-      } else {
-        send();
-      }
-    });
-    req.on('error', reject);
-    req.end();
+      const req = mod.request(reqOpts, res => {
+        const chunks = [];
+        res.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on('error', reject);
+        res.on('end', () => {
+          const rawBuf = Buffer.concat(chunks);
+          // 直连路径通过 res.headers 重建解析
+          const headers2 = {};
+          for (const k of Object.keys(res.headers)) headers2[k] = String(res.headers[k]);
+          let bodyBuf = rawBuf;
+          if (/chunked/i.test(headers2['transfer-encoding'] || '')) bodyBuf = decodeChunked(bodyBuf);
+          if (/gzip/i.test(headers2['content-encoding'] || '')) {
+            try { bodyBuf = zlib.gunzipSync(bodyBuf); } catch (_) { /* keep */ }
+          }
+          resolve({ status: res.statusCode, headers: headers2, bodyBuf, bodyText: bodyBuf.toString('utf8') });
+        });
+      });
+      req.setTimeout(timeout, () => req.destroy(new Error('请求超时')));
+      req.on('error', reject);
+      if (body) req.write(body);
+      req.end();
+    }
   });
 }
 
-/** 直连（本地自测 / 无代理场景） */
-function direct(targetHost, targetPort, isHttps, endpoint, payload, ca) {
-  return new Promise((resolve, reject) => {
-    const headers = {
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer ' + KEY,
-      'Content-Length': String(payload.length),
-    };
-    const opts = {
-      host: targetHost,
-      port: targetPort,
-      method: 'POST',
-      path: endpoint.pathname + endpoint.search,
-      headers,
-      ...(isHttps ? { ca } : {}),
-    };
-    const mod = isHttps ? https : http;
-    const req = mod.request(opts, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('error', reject);
-      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
-    });
-    req.setTimeout(120000, () => req.destroy(new Error('模型请求超时')));
-    req.on('error', reject);
-    req.write(payload);
-    req.end();
-  });
+/** 带最多 3 次重定向的请求（自动识别页面字符编码） */
+async function requestFollow(urlStr, opts = {}, redirects = 3) {
+  const resp = await request(urlStr, opts);
+  if (resp.status >= 300 && resp.status < 400 && resp.headers.location && redirects > 0) {
+    const next = new URL(resp.headers.location, urlStr).toString();
+    log('重定向到:', next.slice(0, 160));
+    return requestFollow(next, opts, redirects - 1);
+  }
+  return resp;
 }
 
 /** 向 <baseurl>/chat/completions 发一次非流式 POST */
 async function postChat(baseurl, body) {
   const endpoint = new URL(baseurl.replace(/\/$/, '') + '/chat/completions');
-  const targetHost = endpoint.hostname;
-  const isHttps = endpoint.protocol === 'https:';
-  const targetPort = Number(endpoint.port) || (isHttps ? 443 : 80);
-  const ca = buildCaPem();
-  const payload = Buffer.from(JSON.stringify(body), 'utf8');
-
-  const proxyStr = isHttps
-    ? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy)
-    : (process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy);
-
-  const via = proxyStr && !noProxyMatch(targetHost);
-  log('请求模型:', endpoint.host, via ? '(经代理)' : '(直连)');
-  const resp = via
-    ? await viaProxy(proxyStr, targetHost, targetPort, isHttps, endpoint, payload, ca)
-    : await direct(targetHost, targetPort, isHttps, endpoint, payload, ca);
-
+  const payload = JSON.stringify(body);
+  const resp = await request(endpoint.toString(), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + KEY,
+      'Accept': 'application/json',
+      'Connection': 'close',
+    },
+    body: payload,
+    timeout: 120000,
+  });
+  log('模型请求:', endpoint.host, 'HTTP', resp.status);
   if (resp.status < 200 || resp.status >= 300) {
-    throw new Error(`模型服务返回 ${resp.status}: ${resp.body.slice(0, 300)}`);
+    throw new Error(`模型服务返回 ${resp.status}: ${resp.bodyText.slice(0, 300)}`);
   }
   let data;
-  try { data = JSON.parse(resp.body); }
+  try { data = JSON.parse(resp.bodyText); }
   catch (e) {
-    // 保险：从响应里提取第一个完整的 JSON 对象（忽略前后空白/多余字符）
-    const start = resp.body.indexOf('{');
-    const end = resp.body.lastIndexOf('}');
+    const start = resp.bodyText.indexOf('{');
+    const end = resp.bodyText.lastIndexOf('}');
     if (start >= 0 && end > start) {
-      try { data = JSON.parse(resp.body.slice(start, end + 1)); } catch (_) { /* fallthrough */ }
+      try { data = JSON.parse(resp.bodyText.slice(start, end + 1)); } catch (_) { /* fallthrough */ }
     }
-    if (!data) throw new Error('模型响应不是合法 JSON: ' + resp.body.slice(0, 200));
+    if (!data) throw new Error('模型响应不是合法 JSON: ' + resp.bodyText.slice(0, 200));
   }
   const message = data.choices && data.choices[0] && data.choices[0].message;
   if (!message) throw new Error('模型响应缺少 choices[0].message');
   return message;
+}
+
+/* ----------------------------- 联网检索后端 ----------------------------- */
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const MAX_SEARCH_CONTENT = 5000;
+const MAX_FETCH_CONTENT = 7000;
+
+function clip(text, max) {
+  return text.length > max ? text.slice(0, max) + `\n\n...(已截断，共 ${text.length} 字符)` : text;
+}
+
+function stripTags(html) {
+  return html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;|&#160;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function htmlToText(html) {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/(p|div|li|tr|h[1-6]|section|article|table)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;|&#160;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/[ \t\r]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .split('\n').map(s => s.trim()).filter(s => s.length > 1).join('\n').trim();
+}
+
+/** 把一段字节流按声明编码解码 */
+function decodeBody(resp) {
+  const ctype = String((resp.headers && resp.headers['content-type']) || '');
+  let charset = /charset=([\w-]+)/i.exec(ctype)?.[1]?.toLowerCase() || '';
+  if (!charset) {
+    const head = resp.bodyBuf.slice(0, 2048).toString('utf8');
+    charset = /charset=["']?([\w-]+)/i.exec(head)?.[1]?.toLowerCase() || 'utf-8';
+  }
+  try {
+    return new TextDecoder(/gb2312|gbk|gb18030/i.test(charset) ? 'gb18030' : charset).decode(resp.bodyBuf);
+  } catch (_) {
+    return resp.bodyBuf.toString('utf8');
+  }
+}
+
+/**
+ * 可选自检覆盖（Runner 不会设置，跑分时完全不生效）：
+ * 设置 DSH_SEARCH_URL / DSH_FETCH_URL 可把检索请求指向本地 mock，
+ * 形如 http://127.0.0.1:PORT/search?q={q} 、http://127.0.0.1:PORT/fetch?url={url}
+ */
+function searchOverrideUrl(query) {
+  const tpl = process.env.DSH_SEARCH_URL;
+  return tpl ? tpl.replace('{q}', encodeURIComponent(query)) : null;
+}
+
+/** 后端：Jina Search（免密钥，返回 Markdown，对中文长尾词友好） */
+async function searchJina(query, count) {
+  const override = searchOverrideUrl(query);
+  const url = override || `https://s.jina.ai/?q=${encodeURIComponent(query)}`;
+  const resp = await requestFollow(url, {
+    method: 'GET',
+    headers: { 'User-Agent': UA, 'Accept': 'text/plain', 'Accept-Language': 'zh-CN,zh;q=0.9' },
+    timeout: 30000,
+  });
+  if (resp.status < 200 || resp.status >= 300) throw new Error('Jina Search ' + resp.status);
+  let text = decodeBody(resp).trim();
+  // Jina 有时会返回 "No results found" 或错误页
+  if (!text || /^\s*(error|no result)/i.test(text)) return null;
+  // 截断到 count 条左右
+  return `[来源: Jina Search]\n\n${clip(text, MAX_SEARCH_CONTENT)}`;
+}
+
+/** 后端：Bing 搜索（免密钥） */
+async function searchBing(query, count) {
+  const url = `https://cn.bing.com/search?q=${encodeURIComponent(query)}`;
+  const resp = await requestFollow(url, {
+    method: 'GET',
+    headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
+    timeout: 30000,
+  });
+  if (resp.status < 200 || resp.status >= 300) throw new Error('Bing ' + resp.status);
+  const html = decodeBody(resp);
+  const lines = [];
+  const itemRe = /<li class="b_algo"[\s\S]*?<\/li>/g;
+  let item;
+  while ((item = itemRe.exec(html)) !== null && lines.length < count) {
+    const block = item[0];
+    const hrefMatch = block.match(/<h2[^>]*>\s*<a[^>]*href="([^"]+)"/);
+    const titleMatch = block.match(/<h2[^>]*>\s*<a[^>]*>([\s\S]*?)<\/a>/);
+    if (!hrefMatch || !titleMatch) continue;
+    const capMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>/);
+    lines.push(`${lines.length + 1}. ${stripTags(titleMatch[1])}\n   URL: ${hrefMatch[1]}\n   摘要: ${capMatch ? stripTags(capMatch[1]) : ''}`);
+  }
+  return lines.length > 0 ? `[来源: Bing]\n\n${lines.join('\n\n')}` : null;
+}
+
+/** 后端：DuckDuckGo HTML（免密钥） */
+async function searchDuckDuckGo(query, count) {
+  const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+  const resp = await requestFollow(url, {
+    method: 'GET',
+    headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
+    timeout: 30000,
+  });
+  if (resp.status < 200 || resp.status >= 300) throw new Error('DuckDuckGo ' + resp.status);
+  const html = decodeBody(resp);
+  const lines = [];
+  const linkRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+  let match;
+  while ((match = linkRe.exec(html)) !== null && lines.length < count) {
+    let u = match[1];
+    const uddg = u.match(/uddg=([^&]+)/);
+    if (uddg) { try { u = decodeURIComponent(uddg[1]); } catch (_) { /* keep */ } }
+    const tail = html.slice(match.index, match.index + 2500);
+    const sn = tail.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/);
+    lines.push(`${lines.length + 1}. ${stripTags(match[2])}\n   URL: ${u}\n   摘要: ${sn ? stripTags(sn[1]) : ''}`);
+  }
+  return lines.length > 0 ? `[来源: DuckDuckGo]\n\n${lines.join('\n\n')}` : null;
+}
+
+/** 疑问词与语气词：放进搜索框只会把搜索引擎带偏 */
+const FILLER_WORDS = [
+  '有几个', '有多少个', '有多少', '是什么', '是什么样的', '有哪些', '哪些',
+  '怎么样', '怎么办', '为什么', '请问', '帮我查一下', '帮我查', '帮我搜索',
+  '帮我', '查一下', '搜索一下', '我想知道', '告诉我', '现在的', '目前的',
+  '最新的', '一下', '吗', '呢', '啊', '？', '?',
+];
+function normalizeQuery(raw) {
+  let q = raw.trim();
+  for (const w of FILLER_WORDS) q = q.split(w).join(' ');
+  q = q.replace(/[，,。！!、：:；;]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!q.includes(' ') && q.length > 14) {
+    q = q.replace(/(学院|大学|学校|中学|小学|公司|集团|医院|政府|教育局|交通局)/g, '$1 ').trim();
+  }
+  return q || raw.trim();
+}
+function queryCandidates(query) {
+  const tokens = query.split(/\s+/).filter(Boolean);
+  const cs = [query];
+  if (tokens.length > 1) {
+    for (const t of tokens) if (t.length >= 2 && !cs.includes(t)) cs.push(t);
+    const firstTwo = tokens.slice(0, 2).join(' ');
+    if (!cs.includes(firstTwo)) cs.push(firstTwo);
+  }
+  return cs;
+}
+function looksOffTarget(query, result) {
+  const tokens = query.split(/\s+/).filter(t => t.length >= 2);
+  if (!tokens.length) return false;
+  return tokens.filter(t => result.includes(t)).length === 0;
+}
+
+async function webSearch(rawQuery, count = 5) {
+  const q = normalizeQuery(String(rawQuery || '').trim());
+  if (!q) return '错误：query 不能为空';
+  const n = Math.max(1, Math.min(10, Number(count) || 5));
+  const backends = [
+    { name: 'Jina', fn: searchJina },
+    { name: 'Bing', fn: searchBing },
+    { name: 'DuckDuckGo', fn: searchDuckDuckGo },
+  ];
+  const errors = [];
+  for (const candidate of queryCandidates(q)) {
+    for (const backend of backends) {
+      try {
+        const result = await backend.fn(candidate, n);
+        if (result && !looksOffTarget(candidate, result)) {
+          return candidate !== q ? `[原词相关性低，改用关键词 "${candidate}"]\n\n${result}` : result;
+        }
+        if (result) errors.push(`${backend.name}/${candidate}: 结果跑偏`);
+      } catch (e) {
+        errors.push(`${backend.name}/${candidate}: ${e.message}`);
+      }
+    }
+  }
+  return `搜索未获得相关结果（${errors.slice(0, 6).join('; ')}）。请尝试更换关键词，或基于已有信息作答。`;
+}
+
+/** 网页抓取：直连优先 -> Jina Reader 兜底，均走代理 */
+async function webFetch(rawUrl) {
+  let url = String(rawUrl || '').trim();
+  if (!/^https?:\/\//i.test(url)) return '错误：url 必须是 http/https 开头的完整地址';
+  const errors = [];
+  // 自测：把任意 URL 重定向到本地 mock（形如 http://127.0.0.1:PORT/fetch?u=原URL）
+  const fetchOverride = process.env.DSH_FETCH_OVERRIDE;
+  if (fetchOverride) url = fetchOverride.replace('{url}', encodeURIComponent(url));
+  // 后端 1：直连（经代理）
+  try {
+    const resp = await requestFollow(url, {
+
+      method: 'GET',
+      headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9' },
+      timeout: 30000,
+    });
+    if (resp.status >= 200 && resp.status < 300) {
+      const text = htmlToText(decodeBody(resp));
+      if (text && text.length > 30) return `来源: ${url}\n\n${clip(text, MAX_FETCH_CONTENT)}`;
+      errors.push('直连: 正文为空');
+    } else errors.push('直连: HTTP ' + resp.status);
+  } catch (e) { errors.push('直连: ' + e.message); }
+  // 后端 2：Jina Reader
+  try {
+    const resp = await requestFollow(`https://r.jina.ai/${url}`, {
+      method: 'GET',
+      headers: { 'User-Agent': UA, 'Accept': 'text/plain' },
+      timeout: 40000,
+    });
+    if (resp.status >= 200 && resp.status < 300) {
+      const text = decodeBody(resp).trim();
+      if (text) return `来源: ${url} (Jina Reader)\n\n${clip(text, MAX_FETCH_CONTENT)}`;
+      errors.push('Jina: 空内容');
+    } else errors.push('Jina: HTTP ' + resp.status);
+  } catch (e) { errors.push('Jina: ' + e.message); }
+  return `抓取失败（${errors.join('; ')}）。请换一个来源或改用搜索摘要作答。`;
 }
 
 /* ----------------------------- 工具定义 ----------------------------- */
@@ -244,14 +518,46 @@ const TOOLS = [
   {
     type: 'function',
     function: {
-      name: 'write_file',
-      description: '在启动目录下写入一个产物文件。需要提交文件时必须调用此工具。',
+      name: 'web_search',
+      description:
+        '联网搜索网页。凡是需要查证的事实、人物、时间、数值、网络用语来源、最新信息等，' +
+        '必须先用本工具搜索，不要仅凭记忆作答。返回标题、链接和摘要。' +
+        '重要：query 用简短关键词（核心名词用空格隔开），不要传完整长问句，否则搜索引擎会跑偏。',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: '相对启动目录的文件路径，如 answer.txt 或 reports/result.txt' },
+          query: { type: 'string', description: '搜索关键词，1-128 字符' },
+          count: { type: 'integer', description: '返回结果条数 1-10，默认 5' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_fetch',
+      description:
+        '抓取指定 URL 的网页正文（纯文本）。当搜索结果里的某条需要展开细读、' +
+        '或题目直接给出链接时使用。参数是完整 http/https URL。',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string', description: '完整网页地址，以 http:// 或 https:// 开头' } },
+        required: ['url'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: '在启动目录下写入一个产物文件。题目要求提交文件时必须调用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '相对启动目录的文件路径，如 answer.txt' },
           content: { type: 'string', description: '要写入文件的完整文本内容' },
-          summary: { type: 'string', description: '一句话中文简介，用于 outputs.content，例如“发票汇总，共 10 条”' },
+          summary: { type: 'string', description: '一句话中文简介，用于 outputs.content' },
         },
         required: ['path', 'content'],
       },
@@ -271,7 +577,9 @@ const TOOLS = [
   },
 ];
 
-function execTool(name, args, outputs) {
+async function execTool(name, args, outputs) {
+  if (name === 'web_search') return await webSearch(args.query, args.count);
+  if (name === 'web_fetch') return await webFetch(args.url);
   if (name === 'write_file') {
     const rel = String(args.path || '');
     if (!rel) return '错误：path 不能为空';
@@ -286,10 +594,10 @@ function execTool(name, args, outputs) {
   if (name === 'read_file') {
     const rel = String(args.path || '');
     if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(rel)) {
-      return '图片不在本地磁盘，它已作为 image_url 附在对话消息里，请直接查看消息中的图片作答，不要再用 read_file 找图片。';
+      return '图片不在本地磁盘，它已作为 image_url 附在对话消息里，请直接查看消息中的图片作答。';
     }
     const abs = path.isAbsolute(rel) ? rel : path.resolve(process.cwd(), rel);
-    if (!fs.existsSync(abs)) return '文件不存在，请勿反复重试；如题目需要写文件请用 write_file，否则直接给出文字答案。';
+    if (!fs.existsSync(abs)) return '文件不存在，请勿反复重试；需要写文件请用 write_file，否则直接给出文字答案。';
     return fs.readFileSync(abs, 'utf8').slice(0, 20000);
   }
   return `错误：未知工具 ${name}`;
@@ -307,7 +615,6 @@ function createTracer(filePath) {
     add(obj) {
       lastTime = Math.max(Date.now(), lastTime + 1);
       const rec = { seq: seq++, turn: 1, time: lastTime, ...obj };
-      // 脱敏：轨迹里绝不出现凭据
       lines.push(JSON.stringify(scrubRec(rec)));
     },
     save() { fs.writeFileSync(abs, lines.join('\n') + '\n', 'utf8'); },
@@ -323,8 +630,7 @@ function scrubRec(value) {
   }
   return value;
 }
-
-/** 轨迹只保留附件编号，去掉带签名的 URL（平台明确要求） */
+/** 轨迹只保留附件编号，去掉带签名的 URL（平台要求） */
 function scrubAttachments(text) {
   return String(text)
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, (m, alt) => `![${alt || '图片'}]`)
@@ -333,55 +639,47 @@ function scrubAttachments(text) {
 }
 
 /**
- * 把 prompt 转成 OpenAI user content。
- * 平台图文题里的图片是 Markdown 语法 ![附件N](url)，模型网关只认 image_url 多模态块，
- * 若整段当纯文本发，模型会报 "No image available"（正是预检失败现象）。
- * 因此：把每张 ![](url) 拆成一个 text 块 + 一个 image_url 块；没有图片时退回纯字符串。
+ * 把 prompt 转成 OpenAI user content（图片题转多模态 image_url）
  */
 function buildUserContent(prompt) {
   const imageRe = /!\[([^\]]*)\]\(([^)]+)\)/g;
   const parts = [];
-  let last = 0;
-  let match;
-  let hasImage = false;
+  let last = 0, match, hasImage = false;
   while ((match = imageRe.exec(prompt)) !== null) {
     const before = prompt.slice(last, match.index);
     if (before.trim()) parts.push({ type: 'text', text: before });
-    let url = match[2].trim();
-    try { url = decodeURI(url); } catch (_) { /* keep as-is */ }
-    parts.push({ type: 'image_url', image_url: { url } });
+    let u = match[2].trim();
+    try { u = decodeURI(u); } catch (_) { /* keep */ }
+    parts.push({ type: 'image_url', image_url: { url: u } });
     hasImage = true;
     last = match.index + match[0].length;
   }
   const tail = prompt.slice(last);
   if (tail.trim()) parts.push({ type: 'text', text: tail });
-  if (!hasImage) return prompt; // 纯文本题：保持字符串，兼容所有网关
+  if (!hasImage) return prompt;
   log('检测到图片附件，已按多模态 image_url 发送，共', parts.filter(p => p.type === 'image_url').length, '张');
   return parts;
 }
 
-/** 从模型 message.content 中抽取纯文本答案（兼容字符串 / 数组 / JSON 字符串） */
+/** 从 message.content 抽取文本（兼容字符串 / 数组 / JSON 字符串） */
 function extractTextContent(content) {
   if (typeof content === 'string') {
-    // 平台网关有时把 {"reasoning_content":..,"content":..} 序列化成字符串塞进 content
     const t = content.trim();
     if (t.startsWith('{') || t.startsWith('[')) {
       try {
         const obj = JSON.parse(t);
         if (obj && typeof obj.content === 'string') return obj.content;
         if (obj && Array.isArray(obj.content)) return extractTextContent(obj.content);
-      } catch (_) { /* 非 JSON 字符串，按普通文本 */ }
+      } catch (_) { /* 普通文本 */ }
     }
     return content;
   }
   if (Array.isArray(content)) {
-    return content
-      .map(part => {
-        if (typeof part === 'string') return part;
-        if (part && typeof part.text === 'string') return part.text;
-        return '';
-      })
-      .join('');
+    return content.map(p => {
+      if (typeof p === 'string') return p;
+      if (p && typeof p.text === 'string') return p.text;
+      return '';
+    }).join('');
   }
   return '';
 }
@@ -393,17 +691,20 @@ async function main() {
   KEY = key;
   log('启动，参数解析完成');
 
-  // 把 Markdown 图片链接转成多模态 content，让模型真正"看到"图文题里的图片
   const userContent = buildUserContent(prompt);
 
   const messages = [
     {
       role: 'system',
       content:
-        '你是一个严谨的答题助手。请仔细阅读题目，必要时使用提供的工具完成计算或生成文件。' +
-        '题目中的图片已经作为图片消息附在对话里，请直接观察图片作答，不要用 read_file 去找图片。' +
-        '需要提交文件时，必须调用 write_file 把内容写入磁盘，并在 summary 中给出简短中文说明。' +
-        '完成所有步骤后，给出最终答案（简洁、明确）。答案只包含结论文本，不要输出 JSON 包装。',
+        '你是一个严谨的答题助手，具备联网搜索能力（web_search）和网页抓取能力（web_fetch）。' +
+        '【强制要求】对于任何需要查证的事实、人物身份、学历、时间、数值、网络用语来源、最新事件等，' +
+        '必须先用 web_search 搜索（可多次、换不同关键词），必要时用 web_fetch 打开相关网页细读，' +
+        '再依据检索到的资料作答。绝对不要只凭记忆回答，也不要回答"无法查证/没有公认答案/查不到"——' +
+        '如果资料不完整，就给出检索到的最可能结论，并简要注明依据。' +
+        '题目中的图片已作为图片消息附在对话里，直接观察图片作答，不要用 read_file 找图片。' +
+        '需要提交文件时，必须调用 write_file 写入磁盘，并在 summary 中给出简短中文说明。' +
+        '完成所有步骤后给出最终答案：简洁、确定、直接点题；答案文本不要输出 JSON 包装。',
     },
     { role: 'user', content: userContent },
   ];
@@ -414,6 +715,7 @@ async function main() {
   tracer.add({ role: 'user', content: prompt });
 
   let finalAnswer = '';
+  let searchCount = 0;
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
     const body = {
@@ -433,9 +735,17 @@ async function main() {
       for (const call of calls) {
         const name = call.function && call.function.name;
         let parsedArgs = {};
-        try { parsedArgs = JSON.parse(call.function.arguments || '{}'); } catch (_) { /* keep empty */ }
-        log('调用工具:', name);
-        const result = execTool(name, parsedArgs, outputs);
+        try { parsedArgs = JSON.parse(call.function.arguments || '{}'); } catch (_) { /* keep */ }
+        if (name === 'web_search') searchCount++;
+        log('调用工具:', name, '参数:', JSON.stringify(parsedArgs).slice(0, 200));
+
+        // 搜索次数兜底：超限后返回提示，逼模型基于已有信息作答
+        let result;
+        if (name === 'web_search' && searchCount > MAX_SEARCH_ATTEMPTS) {
+          result = '本轮搜索次数已达上限，请基于已获得的检索结果直接给出最终答案。';
+        } else {
+          result = await execTool(name, parsedArgs, outputs);
+        }
         tracer.add({ role: 'tool', name, arguments: parsedArgs, result: String(result).slice(0, 5000) });
         messages.push({ role: 'tool', tool_call_id: call.id, content: String(result) });
       }
@@ -449,7 +759,6 @@ async function main() {
     finalAnswer = outputs.length
       ? `已完成，生成 ${outputs.length} 个文件。`
       : '已处理完成。';
-    // 循环内最后一次 assistant 可能是空内容，补一条非空最终答复
     tracer.add({ role: 'assistant', content: finalAnswer });
   }
   tracer.save();
