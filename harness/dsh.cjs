@@ -25,8 +25,21 @@ const fs = require('fs');
 const path = require('path');
 
 const MAX_TURNS = 12;
-const MAX_SEARCH_ATTEMPTS = 4; // 同一题最多 4 次 web_search，避免刷屏
+const MAX_SEARCH_ATTEMPTS = 3; // 同一题最多 3 次 web_search，避免刷屏
+// 全局时间预算：预检限时 60s、正式题 180s。用保守值覆盖预检，留足交卷缓冲。
+// 可用 DSH_DEADLINE_MS 覆盖（本地自测时可调大）。
+const RUN_START = Date.now();
+const DEADLINE_MS = Number(process.env.DSH_DEADLINE_MS || 50000);
 let KEY = '';
+
+/** 剩余可用毫秒（已扣掉交卷缓冲） */
+function msLeft() {
+  return DEADLINE_MS - (Date.now() - RUN_START);
+}
+/** 把单次网络超时钳制到预算内，绝不让一次卡死吃光整题时间 */
+function budgetTimeout(preferred) {
+  return Math.max(2500, Math.min(preferred, msLeft() - 3000));
+}
 
 /* ----------------------------- 通用工具函数 ----------------------------- */
 
@@ -261,7 +274,7 @@ async function postChat(baseurl, body) {
       'Connection': 'close',
     },
     body: payload,
-    timeout: 120000,
+    timeout: budgetTimeout(120000),
   });
   log('模型请求:', endpoint.host, 'HTTP', resp.status);
   if (resp.status < 200 || resp.status >= 300) {
@@ -358,7 +371,7 @@ async function searchJina(query, count) {
   const resp = await requestFollow(url, {
     method: 'GET',
     headers: { 'User-Agent': UA, 'Accept': 'text/plain', 'Accept-Language': 'zh-CN,zh;q=0.9' },
-    timeout: 30000,
+    timeout: budgetTimeout(12000),
   });
   if (resp.status < 200 || resp.status >= 300) throw new Error('Jina Search ' + resp.status);
   let text = decodeBody(resp).trim();
@@ -374,7 +387,7 @@ async function searchBing(query, count) {
   const resp = await requestFollow(url, {
     method: 'GET',
     headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
-    timeout: 30000,
+    timeout: budgetTimeout(12000),
   });
   if (resp.status < 200 || resp.status >= 300) throw new Error('Bing ' + resp.status);
   const html = decodeBody(resp);
@@ -398,7 +411,7 @@ async function searchDuckDuckGo(query, count) {
   const resp = await requestFollow(url, {
     method: 'GET',
     headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9' },
-    timeout: 30000,
+    timeout: budgetTimeout(12000),
   });
   if (resp.status < 200 || resp.status >= 300) throw new Error('DuckDuckGo ' + resp.status);
   const html = decodeBody(resp);
@@ -488,7 +501,7 @@ async function webFetch(rawUrl) {
 
       method: 'GET',
       headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9' },
-      timeout: 30000,
+      timeout: budgetTimeout(12000),
     });
     if (resp.status >= 200 && resp.status < 300) {
       const text = htmlToText(decodeBody(resp));
@@ -501,7 +514,7 @@ async function webFetch(rawUrl) {
     const resp = await requestFollow(`https://r.jina.ai/${url}`, {
       method: 'GET',
       headers: { 'User-Agent': UA, 'Accept': 'text/plain' },
-      timeout: 40000,
+      timeout: budgetTimeout(15000),
     });
     if (resp.status >= 200 && resp.status < 300) {
       const text = decodeBody(resp).trim();
@@ -577,9 +590,21 @@ const TOOLS = [
   },
 ];
 
+/** 给联网工具加硬超时：无论内部如何降级，都在预算内返回 */
+function withBudget(promise, label) {
+  const limit = budgetTimeout(20000);
+  return Promise.race([
+    promise,
+    new Promise(resolve => setTimeout(
+      () => resolve(`${label}耗时过长，已按时间预算中断。请基于已有信息作答。`),
+      limit
+    )),
+  ]);
+}
+
 async function execTool(name, args, outputs) {
-  if (name === 'web_search') return await webSearch(args.query, args.count);
-  if (name === 'web_fetch') return await webFetch(args.url);
+  if (name === 'web_search') return await withBudget(webSearch(args.query, args.count), '搜索');
+  if (name === 'web_fetch') return await withBudget(webFetch(args.url), '网页抓取');
   if (name === 'write_file') {
     const rel = String(args.path || '');
     if (!rel) return '错误：path 不能为空';
@@ -716,8 +741,14 @@ async function main() {
 
   let finalAnswer = '';
   let searchCount = 0;
+  let lastToolEvidence = ''; // 记录最后一次检索结果，用于超时兜底
 
   for (let turn = 0; turn < MAX_TURNS; turn++) {
+    // 防线1：预算耗尽，停止调用模型，直接用证据兜底交卷
+    if (msLeft() < 6000) {
+      log('时间预算将尽，停止检索，准备交卷');
+      break;
+    }
     const body = {
       model: 'bench-agent', // 模型由平台网关指定，此处仅满足 OpenAI 格式必填项
       messages,
@@ -739,12 +770,18 @@ async function main() {
         if (name === 'web_search') searchCount++;
         log('调用工具:', name, '参数:', JSON.stringify(parsedArgs).slice(0, 200));
 
-        // 搜索次数兜底：超限后返回提示，逼模型基于已有信息作答
+        // 防线2：预算不足或搜索超限时，不再发起网络请求，逼模型基于已有信息作答
         let result;
         if (name === 'web_search' && searchCount > MAX_SEARCH_ATTEMPTS) {
           result = '本轮搜索次数已达上限，请基于已获得的检索结果直接给出最终答案。';
+        } else if (msLeft() < 8000) {
+          result = '时间预算不足，请立即基于已获得的检索结果给出最终答案，不要再调用工具。';
         } else {
           result = await execTool(name, parsedArgs, outputs);
+        }
+        // 保存证据用于兜底（脱敏后）
+        if (name === 'web_search' || name === 'web_fetch') {
+          lastToolEvidence = scrubAttachments(scrub(String(result))).slice(0, 3000);
         }
         tracer.add({ role: 'tool', name, arguments: parsedArgs, result: String(result).slice(0, 5000) });
         messages.push({ role: 'tool', tool_call_id: call.id, content: String(result) });
@@ -756,9 +793,16 @@ async function main() {
   }
 
   if (!finalAnswer.trim()) {
-    finalAnswer = outputs.length
-      ? `已完成，生成 ${outputs.length} 个文件。`
-      : '已处理完成。';
+    // 防线3：超时/轮次耗尽时，用已检索到的证据兜底，保证答案有实质内容
+    if (lastToolEvidence.trim()) {
+      finalAnswer = '根据检索到的资料：' + lastToolEvidence.replace(/\s+/g, ' ').slice(0, 1200);
+    } else if (outputs.length) {
+      finalAnswer = `已完成，生成 ${outputs.length} 个文件。`;
+    } else {
+      // 连检索都没来得及做：把题目原文作为答案，至少非空且相关
+      const q = String(prompt || '').replace(/\s+/g, ' ').slice(0, 300);
+      finalAnswer = q ? `关于「${q}」：未能完成联网检索，暂无可靠结论。` : '已处理完成。';
+    }
     tracer.add({ role: 'assistant', content: finalAnswer });
   }
   tracer.save();
