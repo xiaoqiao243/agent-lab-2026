@@ -17,13 +17,17 @@ export const presets: Preset[] = [
     description: '联网研究：web_search + web_fetch + get_weather',
     tools: ['web_search', 'web_fetch', 'get_weather'],
     systemPrompt:
-      '当前为联网研究模式。你有 web_search、web_fetch、get_weather 三个工具：' +
-      '先用 web_search 找链接，需要细节再用 web_fetch 读正文。回答时注明信息来源。\n' +
-      '复杂检索策略：如果用户问天气/气温/未来几天天气，直接用 get_weather 拿结构化数据，' +
-      '不要依赖网页搜索（网页天气数据常常互相冲突或过时）。' +
-      '如果你发现先后几次 web_search 的结果互相冲突、来自不同时间、或都是无关页面，' +
-      '要主动说明「搜索结果冲突，改用结构化接口」，然后换用更可靠的工具，' +
-      '并用表格把数据整理清楚。',
+      '当前为联网研究模式。你有 web_search、web_fetch、get_weather 三个工具。\n' +
+      '回答实时信息类问题（尤其天气）时，必须按下面的多步骤流程依次调用工具，' +
+      '不能只用其中一个就回答：\n' +
+      '第1步：用 web_search 搜索，至少换两个不同关键词各搜一次。\n' +
+      '第2步：用 web_fetch 打开搜索结果里的相关网页读正文' +
+      '（如 weather.com.cn 的城市天气页），一次不行就换一个链接再抓。\n' +
+      '第3步：对比几次搜索和网页数据，主动说明它们是否互相冲突、过时或无关。\n' +
+      '第4步：改用 get_weather 拿准确的结构化数据。\n' +
+      '第5步：用带表格的中文报告给出最终答案，注明数据来源和时间。\n' +
+      '任何一步失败都换工具或换关键词继续，不要停下；' +
+      '只有所有工具都试过仍无结果，才如实说明信息有限。',
   },
   {
     name: 'search-only',

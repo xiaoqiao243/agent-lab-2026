@@ -6,8 +6,8 @@ import type { ChatMessage, ToolCall } from '../types.js';
 import { chat } from '../llm/siliconflow.js';
 import type { PluginManager } from './plugin-manager.js';
 
-const MAX_TURNS = 5;        // 防止工具调用死循环
-const MAX_CALLS_PER_TOOL = 2; // 同一个工具最多调用 2 次（按名字算，不看参数）
+const MAX_TURNS = 8;        // 多轮检索需要更多轮次（搜索→抓取→改道→回答）
+const MAX_CALLS_PER_TOOL = 3; // 同一个工具最多调用 3 次（按名字算，允许换关键词重试）
 
 export class Agent {
   private history: ChatMessage[] = [];
@@ -25,9 +25,9 @@ export class Agent {
         role: 'system',
         content:
           '你是一个严谨的中文研究助手。回答要基于事实、简洁明了。' +
-          '当需要实时信息或网页内容时，主动调用提供的工具，不要凭空编造。\n' +
-          '重要：同一个工具用相同的参数最多调用一次。如果搜索结果不能回答用户的问题，' +
-          '就直接根据已有结果如实回答（可以说明信息有限），不要重复调用工具。\n\n' +
+          '当需要实时信息时，必须按 preset 要求完成多步骤检索，不要凭空编造。\n' +
+          '重要：允许换关键词多次调用同一个工具，但不要用完全相同的参数重复调用；' +
+          '一轮检索至少调用 2 个不同的工具，展示完整的检索与交叉验证过程。\n\n' +
           preset.systemPrompt,
       },
     ];
