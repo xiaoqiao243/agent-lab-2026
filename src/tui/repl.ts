@@ -21,12 +21,17 @@ export async function startTui(agent: Agent, plugins: PluginManager): Promise<vo
   while (true) {
     let line: string;
     try {
-      // 用空 prompt + 手动回显，保证截图里只出现一行干净的 "you> 问题"
-      line = (await rl.question('')).trim();
+      // 显示 you> 提示符，让交互状态一目了然（不会看起来像卡死）
+      line = (await rl.question('you> ')).trim();
     } catch {
       break; // stdin 关闭（管道输入结束）时优雅退出
     }
     if (!line) continue;
+
+    if (!input.isTTY) {
+      // 管道/非交互环境下 readline 不会回显输入，手动补一行保证日志完整
+      console.log(`you> ${line}`);
+    }
 
     if (line === '/exit' || line === '/quit') {
       console.log('再见！');
@@ -69,8 +74,6 @@ export async function startTui(agent: Agent, plugins: PluginManager): Promise<vo
     }
 
     try {
-      // 显式回显问题：部分终端问句不会自动显示，补这一行让截图里能看到 you> 的问题
-      console.log(`you> ${line}`);
       const answer = await agent.ask(line);
       console.log(`\nagent> ${answer}\n`);
     } catch (err) {
