@@ -82,33 +82,40 @@ function noProxyMatch(host) {
   });
 }
 
-function decodeChunked(text) {
-  let out = '';
-  let rest = text;
-  while (rest.length) {
-    const nl = rest.indexOf('\r\n');
+/**
+ * Chunked 解码必须在 Buffer 上按「字节」操作。
+ * 之前用 JS 字符串按字节数切片，中文（UTF-8 多字节）会被切坏导致 JSON 截断。
+ */
+function decodeChunked(buf) {
+  const out = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const nl = buf.indexOf('\r\n', pos);
     if (nl < 0) break;
-    const size = parseInt(rest.slice(0, nl).split(';')[0], 16);
-    if (Number.isNaN(size) || size === 0) break;
-    out += rest.slice(nl + 2, nl + 2 + size);
-    rest = rest.slice(nl + 2 + size + 2);
+    const sizeLine = buf.slice(pos, nl).toString('ascii').split(';')[0].trim();
+    const size = parseInt(sizeLine, 16);
+    if (Number.isNaN(size)) break;
+    pos = nl + 2;
+    if (size === 0) break; // 最后一个 chunk（后面可能有 trailer）
+    out.push(buf.slice(pos, pos + size)); // 按字节精确切片
+    pos += size + 2; // 跳过该 chunk 后的 \r\n
   }
-  return out;
+  return Buffer.concat(out);
 }
 
 function collect(stream, resolve, reject) {
   const chunks = [];
-  stream.on('data', c => chunks.push(c));
+  stream.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
   stream.on('error', reject);
   stream.on('end', () => {
-    const raw = Buffer.concat(chunks).toString('utf8');
+    const raw = Buffer.concat(chunks);
     const idx = raw.indexOf('\r\n\r\n');
-    if (idx < 0) return reject(new Error('HTTP 响应格式异常: ' + raw.slice(0, 160)));
-    const head = raw.slice(0, idx);
-    let body = raw.slice(idx + 4);
-    if (/transfer-encoding:\s*chunked/i.test(head)) body = decodeChunked(body);
+    if (idx < 0) return reject(new Error('HTTP 响应格式异常: ' + raw.toString('utf8').slice(0, 160)));
+    const head = raw.slice(0, idx).toString('latin1');
+    let bodyBuf = raw.slice(idx + 4);
+    if (/transfer-encoding:\s*chunked/i.test(head)) bodyBuf = decodeChunked(bodyBuf);
     const m = head.match(/\s(\d{3})/);
-    resolve({ status: m ? Number(m[1]) : 0, body });
+    resolve({ status: m ? Number(m[1]) : 0, body: bodyBuf.toString('utf8') });
   });
 }
 
@@ -278,8 +285,11 @@ function execTool(name, args, outputs) {
   }
   if (name === 'read_file') {
     const rel = String(args.path || '');
+    if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(rel)) {
+      return '图片不在本地磁盘，它已作为 image_url 附在对话消息里，请直接查看消息中的图片作答，不要再用 read_file 找图片。';
+    }
     const abs = path.isAbsolute(rel) ? rel : path.resolve(process.cwd(), rel);
-    if (!fs.existsSync(abs)) return `错误：文件不存在 ${rel}`;
+    if (!fs.existsSync(abs)) return '文件不存在，请勿反复重试；如题目需要写文件请用 write_file，否则直接给出文字答案。';
     return fs.readFileSync(abs, 'utf8').slice(0, 20000);
   }
   return `错误：未知工具 ${name}`;
@@ -304,7 +314,7 @@ function createTracer(filePath) {
   };
 }
 function scrubRec(value) {
-  if (typeof value === 'string') return scrub(value);
+  if (typeof value === 'string') return scrubAttachments(scrub(value));
   if (Array.isArray(value)) return value.map(scrubRec);
   if (value && typeof value === 'object') {
     const out = {};
@@ -314,6 +324,68 @@ function scrubRec(value) {
   return value;
 }
 
+/** 轨迹只保留附件编号，去掉带签名的 URL（平台明确要求） */
+function scrubAttachments(text) {
+  return String(text)
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, (m, alt) => `![${alt || '图片'}]`)
+    .replace(/\[(附件[^\]]*)\]\([^)]+\)/g, (m, label) => `[${label}]`)
+    .replace(/https?:\/\/[^\s)"']+/g, '[链接]');
+}
+
+/**
+ * 把 prompt 转成 OpenAI user content。
+ * 平台图文题里的图片是 Markdown 语法 ![附件N](url)，模型网关只认 image_url 多模态块，
+ * 若整段当纯文本发，模型会报 "No image available"（正是预检失败现象）。
+ * 因此：把每张 ![](url) 拆成一个 text 块 + 一个 image_url 块；没有图片时退回纯字符串。
+ */
+function buildUserContent(prompt) {
+  const imageRe = /!\[([^\]]*)\]\(([^)]+)\)/g;
+  const parts = [];
+  let last = 0;
+  let match;
+  let hasImage = false;
+  while ((match = imageRe.exec(prompt)) !== null) {
+    const before = prompt.slice(last, match.index);
+    if (before.trim()) parts.push({ type: 'text', text: before });
+    let url = match[2].trim();
+    try { url = decodeURI(url); } catch (_) { /* keep as-is */ }
+    parts.push({ type: 'image_url', image_url: { url } });
+    hasImage = true;
+    last = match.index + match[0].length;
+  }
+  const tail = prompt.slice(last);
+  if (tail.trim()) parts.push({ type: 'text', text: tail });
+  if (!hasImage) return prompt; // 纯文本题：保持字符串，兼容所有网关
+  log('检测到图片附件，已按多模态 image_url 发送，共', parts.filter(p => p.type === 'image_url').length, '张');
+  return parts;
+}
+
+/** 从模型 message.content 中抽取纯文本答案（兼容字符串 / 数组 / JSON 字符串） */
+function extractTextContent(content) {
+  if (typeof content === 'string') {
+    // 平台网关有时把 {"reasoning_content":..,"content":..} 序列化成字符串塞进 content
+    const t = content.trim();
+    if (t.startsWith('{') || t.startsWith('[')) {
+      try {
+        const obj = JSON.parse(t);
+        if (obj && typeof obj.content === 'string') return obj.content;
+        if (obj && Array.isArray(obj.content)) return extractTextContent(obj.content);
+      } catch (_) { /* 非 JSON 字符串，按普通文本 */ }
+    }
+    return content;
+  }
+  if (Array.isArray(content)) {
+    return content
+      .map(part => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part.text === 'string') return part.text;
+        return '';
+      })
+      .join('');
+  }
+  return '';
+}
+
 /* ----------------------------- 主流程 ----------------------------- */
 
 async function main() {
@@ -321,22 +393,17 @@ async function main() {
   KEY = key;
   log('启动，参数解析完成');
 
-  // 多模态兼容：若 prompt 本身是 OpenAI content parts 的 JSON 数组，则原样作为数组传递
-  let userContent = prompt;
-  try {
-    const parsed = JSON.parse(prompt);
-    if (Array.isArray(parsed) && parsed.every(x => x && typeof x === 'object' && 'type' in x)) {
-      userContent = parsed;
-    }
-  } catch (_) { /* 普通文本，按原样 */ }
+  // 把 Markdown 图片链接转成多模态 content，让模型真正"看到"图文题里的图片
+  const userContent = buildUserContent(prompt);
 
   const messages = [
     {
       role: 'system',
       content:
         '你是一个严谨的答题助手。请仔细阅读题目，必要时使用提供的工具完成计算或生成文件。' +
+        '题目中的图片已经作为图片消息附在对话里，请直接观察图片作答，不要用 read_file 去找图片。' +
         '需要提交文件时，必须调用 write_file 把内容写入磁盘，并在 summary 中给出简短中文说明。' +
-        '完成所有步骤后，给出最终答案（简洁、明确）。',
+        '完成所有步骤后，给出最终答案（简洁、明确）。答案只包含结论文本，不要输出 JSON 包装。',
     },
     { role: 'user', content: userContent },
   ];
@@ -357,7 +424,7 @@ async function main() {
       tool_choice: 'auto',
     };
     const message = await postChat(baseurl, body);
-    const content = typeof message.content === 'string' ? message.content : '';
+    const content = extractTextContent(message.content);
     tracer.add({ role: 'assistant', content });
 
     const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
